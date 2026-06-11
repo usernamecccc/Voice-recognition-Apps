@@ -113,6 +113,21 @@ type SegmentMetrics = {
   preview: string
 }
 
+type HistoryKeyword = {
+  word: string
+  count: number
+}
+
+type HistoryEntry = {
+  id: string
+  submittedAt: string
+  durationSeconds: number
+  wordCount: number
+  wpm: number
+  keywords: HistoryKeyword[]
+  transcript: string
+}
+
 const draftTranscript = ref('')
 const interimSegment = ref('')
 const submittedTranscript = ref('')
@@ -129,6 +144,7 @@ const lastRecognitionError = ref('')
 const lastIflytekCode = ref<number | null>(null)
 const segmentCount = ref(0)
 const segmentMetricsList = ref<SegmentMetrics[]>([])
+const submissionHistory = ref<HistoryEntry[]>([])
 
 let wsClient: WebSocket | null = null
 let transcribeRunId = 0
@@ -140,6 +156,8 @@ let processorNode: ScriptProcessorNode | null = null
 const pcmFrameQueue: string[] = []
 let pcmRemainder: number[] = []
 const PCM_FRAME_SIZE = 640
+const HISTORY_STORAGE_KEY = 'voice-recognition-history-v1'
+const HISTORY_LIMIT = 20
 
 const fullTranscript = computed(() => {
   const live = `${draftTranscript.value} ${interimSegment.value}`.trim()
@@ -272,6 +290,81 @@ const pacingFeedback = computed(() => {
   return 'Pacing is fast. Consider slowing down for better clarity.'
 })
 
+const selectedCurrentHistoryId = ref<string | null>(null)
+const selectedPreviousHistoryId = ref<string | null>(null)
+const selectedHistoryDetailId = ref<string | null>(null)
+const selectedHistoryDeleteIds = ref<string[]>([])
+const historySelectOptions = computed(() =>
+  submissionHistory.value.map((entry) => ({
+    id: entry.id,
+    label: `${formatHistoryTime(entry.submittedAt)} | WPM ${entry.wpm} | Words ${entry.wordCount}`,
+  })),
+)
+
+const currentHistoryEntry = computed(() => {
+  if (selectedCurrentHistoryId.value) {
+    const selected = submissionHistory.value.find((item) => item.id === selectedCurrentHistoryId.value)
+    if (selected) return selected
+  }
+  return submissionHistory.value[0] ?? null
+})
+
+const previousHistoryEntry = computed(() => {
+  const currentId = currentHistoryEntry.value?.id
+  if (selectedPreviousHistoryId.value && selectedPreviousHistoryId.value !== currentId) {
+    const selected = submissionHistory.value.find((item) => item.id === selectedPreviousHistoryId.value)
+    if (selected) return selected
+  }
+  return submissionHistory.value.find((item) => item.id !== currentId) ?? null
+})
+
+const hasHistoryComparison = computed(() => Boolean(currentHistoryEntry.value && previousHistoryEntry.value))
+const selectedHistoryDetailEntry = computed(() => {
+  if (selectedHistoryDetailId.value) {
+    const selected = submissionHistory.value.find((item) => item.id === selectedHistoryDetailId.value)
+    if (selected) return selected
+  }
+  return submissionHistory.value[0] ?? null
+})
+const canDeleteSelectedHistory = computed(() => selectedHistoryDeleteIds.value.length > 0)
+
+const wpmDelta = computed(() => {
+  if (!hasHistoryComparison.value) return null
+  return Number((currentHistoryEntry.value!.wpm - previousHistoryEntry.value!.wpm).toFixed(1))
+})
+
+const keywordComparison = computed(() => {
+  if (!hasHistoryComparison.value) {
+    return {
+      newKeywords: [] as string[],
+      droppedKeywords: [] as string[],
+      commonKeywordTrend: [] as Array<{ word: string; delta: number; current: number; previous: number }>,
+    }
+  }
+
+  const currentMap = new Map(currentHistoryEntry.value!.keywords.map((item) => [item.word, item.count]))
+  const previousMap = new Map(previousHistoryEntry.value!.keywords.map((item) => [item.word, item.count]))
+
+  const newKeywords = [...currentMap.keys()].filter((word) => !previousMap.has(word))
+  const droppedKeywords = [...previousMap.keys()].filter((word) => !currentMap.has(word))
+  const commonKeywordTrend = [...currentMap.entries()]
+    .filter(([word]) => previousMap.has(word))
+    .map(([word, count]) => {
+      const previousCount = previousMap.get(word) ?? 0
+      return {
+        word,
+        current: count,
+        previous: previousCount,
+        delta: count - previousCount,
+      }
+    })
+    .filter((item) => item.delta !== 0)
+    .sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta))
+    .slice(0, 6)
+
+  return { newKeywords, droppedKeywords, commonKeywordTrend }
+})
+
 const statusLabel = computed(() => {
   if (isRecording.value) return 'Recording'
   if (isProcessingSegment.value) return 'Processing'
@@ -313,6 +406,183 @@ function appendDraftSegment(segmentText: string) {
   const lastLine = draftTranscript.value.split('\n').at(-1)?.trim() ?? ''
   if (lastLine === text) return
   draftTranscript.value = draftTranscript.value ? `${draftTranscript.value}\n${text}` : text
+}
+
+function normalizeHistoryEntry(entry: unknown): HistoryEntry | null {
+  if (!entry || typeof entry !== 'object') return null
+  const record = entry as Partial<HistoryEntry>
+  if (
+    typeof record.id !== 'string' ||
+    typeof record.submittedAt !== 'string' ||
+    typeof record.durationSeconds !== 'number' ||
+    typeof record.wordCount !== 'number' ||
+    typeof record.wpm !== 'number' ||
+    !Array.isArray(record.keywords)
+  ) {
+    return null
+  }
+  const keywords = record.keywords
+    .filter((item): item is HistoryKeyword => {
+      return (
+        Boolean(item) &&
+        typeof item === 'object' &&
+        typeof (item as HistoryKeyword).word === 'string' &&
+        typeof (item as HistoryKeyword).count === 'number'
+      )
+    })
+    .slice(0, 8)
+
+  return {
+    id: record.id,
+    submittedAt: record.submittedAt,
+    durationSeconds: record.durationSeconds,
+    wordCount: record.wordCount,
+    wpm: record.wpm,
+    keywords,
+    transcript: typeof record.transcript === 'string' ? record.transcript : '',
+  }
+}
+
+function loadSubmissionHistory() {
+  try {
+    const raw = window.localStorage.getItem(HISTORY_STORAGE_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw) as unknown
+    if (!Array.isArray(parsed)) return []
+    return parsed
+      .map((item) => normalizeHistoryEntry(item))
+      .filter((item): item is HistoryEntry => item !== null)
+      .sort((a, b) => Date.parse(b.submittedAt) - Date.parse(a.submittedAt))
+      .slice(0, HISTORY_LIMIT)
+  } catch {
+    return []
+  }
+}
+
+function syncHistorySelection() {
+  if (submissionHistory.value.length === 0) {
+    selectedCurrentHistoryId.value = null
+    selectedPreviousHistoryId.value = null
+    return
+  }
+  const validIds = new Set(submissionHistory.value.map((item) => item.id))
+  if (!selectedCurrentHistoryId.value || !validIds.has(selectedCurrentHistoryId.value)) {
+    selectedCurrentHistoryId.value = submissionHistory.value[0]?.id ?? null
+  }
+  if (
+    !selectedPreviousHistoryId.value ||
+    !validIds.has(selectedPreviousHistoryId.value) ||
+    selectedPreviousHistoryId.value === selectedCurrentHistoryId.value
+  ) {
+    selectedPreviousHistoryId.value =
+      submissionHistory.value.find((item) => item.id !== selectedCurrentHistoryId.value)?.id ?? null
+  }
+}
+
+function syncHistoryManagerState() {
+  if (submissionHistory.value.length === 0) {
+    selectedHistoryDetailId.value = null
+    selectedHistoryDeleteIds.value = []
+    return
+  }
+  const validIds = new Set(submissionHistory.value.map((item) => item.id))
+  selectedHistoryDeleteIds.value = selectedHistoryDeleteIds.value.filter((id) => validIds.has(id))
+  if (!selectedHistoryDetailId.value || !validIds.has(selectedHistoryDetailId.value)) {
+    selectedHistoryDetailId.value = submissionHistory.value[0]?.id ?? null
+  }
+}
+
+function persistSubmissionHistory() {
+  try {
+    window.localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(submissionHistory.value))
+  } catch {
+    // ignore storage failures
+  }
+}
+
+function addHistoryEntry(entry: HistoryEntry) {
+  submissionHistory.value = [entry, ...submissionHistory.value]
+    .sort((a, b) => Date.parse(b.submittedAt) - Date.parse(a.submittedAt))
+    .slice(0, HISTORY_LIMIT)
+  syncHistorySelection()
+  syncHistoryManagerState()
+  persistSubmissionHistory()
+}
+
+function clearHistory() {
+  submissionHistory.value = []
+  syncHistorySelection()
+  syncHistoryManagerState()
+  persistSubmissionHistory()
+  ElMessage.success('History cleared.')
+}
+
+function formatHistoryTime(iso: string): string {
+  const timestamp = Date.parse(iso)
+  if (Number.isNaN(timestamp)) return iso
+  return new Date(timestamp).toLocaleString()
+}
+
+function onCurrentHistoryChange(value: string) {
+  selectedCurrentHistoryId.value = value
+  if (selectedCurrentHistoryId.value === selectedPreviousHistoryId.value) {
+    selectedPreviousHistoryId.value =
+      submissionHistory.value.find((item) => item.id !== selectedCurrentHistoryId.value)?.id ?? null
+  }
+}
+
+function onPreviousHistoryChange(value: string) {
+  selectedPreviousHistoryId.value = value
+  if (selectedCurrentHistoryId.value === selectedPreviousHistoryId.value) {
+    selectedCurrentHistoryId.value =
+      submissionHistory.value.find((item) => item.id !== selectedPreviousHistoryId.value)?.id ?? null
+  }
+}
+
+function setHistoryAsCurrent(entryId: string) {
+  selectedCurrentHistoryId.value = entryId
+  if (selectedPreviousHistoryId.value === entryId) {
+    selectedPreviousHistoryId.value = submissionHistory.value.find((item) => item.id !== entryId)?.id ?? null
+  }
+}
+
+function setHistoryAsPrevious(entryId: string) {
+  selectedPreviousHistoryId.value = entryId
+  if (selectedCurrentHistoryId.value === entryId) {
+    selectedCurrentHistoryId.value = submissionHistory.value.find((item) => item.id !== entryId)?.id ?? null
+  }
+}
+
+function selectHistoryDetail(entryId: string) {
+  selectedHistoryDetailId.value = entryId
+}
+
+function toggleHistoryDelete(entryId: string, checked: boolean) {
+  if (checked) {
+    if (!selectedHistoryDeleteIds.value.includes(entryId)) {
+      selectedHistoryDeleteIds.value = [...selectedHistoryDeleteIds.value, entryId]
+    }
+    return
+  }
+  selectedHistoryDeleteIds.value = selectedHistoryDeleteIds.value.filter((id) => id !== entryId)
+}
+
+function onHistoryDeleteChange(entryId: string, value: unknown) {
+  toggleHistoryDelete(entryId, Boolean(value))
+}
+
+function deleteSelectedHistory() {
+  if (selectedHistoryDeleteIds.value.length === 0) {
+    ElMessage.warning('No history selected.')
+    return
+  }
+  const ids = new Set(selectedHistoryDeleteIds.value)
+  const deletedCount = selectedHistoryDeleteIds.value.length
+  submissionHistory.value = submissionHistory.value.filter((item) => !ids.has(item.id))
+  syncHistorySelection()
+  syncHistoryManagerState()
+  persistSubmissionHistory()
+  ElMessage.success(`Deleted ${deletedCount} history record(s).`)
 }
 
 function extractResultText(payload: IflytekResultPayload): string {
@@ -638,6 +908,15 @@ function submitTranscript() {
   }
   submittedTranscript.value = draftTranscript.value.trim()
   submittedDurationSeconds.value = draftDurationSeconds.value
+  addHistoryEntry({
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    submittedAt: new Date().toISOString(),
+    durationSeconds: submittedDurationSeconds.value,
+    wordCount: wordCount.value,
+    wpm: wordsPerMinute.value,
+    keywords: keywordStats.value.map(([word, count]) => ({ word, count })),
+    transcript: submittedTranscript.value,
+  })
   ElMessage.success('Transcript submitted. Features 2/3 updated.')
 }
 
@@ -697,6 +976,7 @@ function exportAsJson() {
     draftTranscript: draftTranscript.value,
     submittedTranscript: submittedTranscript.value,
     segmentMetrics: segmentMetricsList.value,
+    submissionHistory: submissionHistory.value,
   }
   downloadFile(JSON.stringify(payload, null, 2), 'speech-session.json', 'application/json')
 }
@@ -748,6 +1028,9 @@ function onGlobalKeyUp(event: KeyboardEvent) {
 }
 
 onMounted(async () => {
+  submissionHistory.value = loadSubmissionHistory()
+  syncHistorySelection()
+  syncHistoryManagerState()
   try {
     const auth = await getIflytekAuth()
     appId.value = auth.appId ?? ''
@@ -842,7 +1125,7 @@ onBeforeUnmount(() => {
 
     <el-card class="card">
       <template #header>
-        <span>Feature 2: Analysis & Export (after Submit)</span>
+        <span>Feature 2: Analysis, Export & WPM Dashboard (after Submit)</span>
       </template>
       <div class="analysis-layout">
         <div class="analysis-left">
@@ -879,12 +1162,6 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </div>
-    </el-card>
-
-    <el-card class="card">
-      <template #header>
-        <span>Feature 3: WPM Dashboard</span>
-      </template>
       <div class="feature3-grid">
         <div class="analysis-meta">
           <span>Avg WPM: {{ averageSegmentWpm }}</span>
@@ -895,6 +1172,196 @@ onBeforeUnmount(() => {
         <div class="chart-box">
           <h3>WPM Trend by Segment</h3>
           <v-chart class="chart" :option="segmentWpmChartOption" autoresize />
+        </div>
+      </div>
+    </el-card>
+
+    <el-card class="card">
+      <template #header>
+        <div class="card-header">
+          <span>Feature 3: History Comparison</span>
+          <div class="history-toolbar">
+            <el-button size="small" type="danger" plain :disabled="!canDeleteSelectedHistory" @click="deleteSelectedHistory">
+              Delete Selected
+            </el-button>
+            <el-button size="small" type="danger" plain :disabled="submissionHistory.length === 0" @click="clearHistory">
+              Clear History
+            </el-button>
+          </div>
+        </div>
+      </template>
+      <div class="history-compare-only">
+        <div class="history-compare">
+          <div class="history-selection-row" v-if="submissionHistory.length > 0">
+            <el-select
+              :model-value="selectedCurrentHistoryId"
+              class="history-select"
+              placeholder="Select comparison A"
+              @change="onCurrentHistoryChange"
+            >
+              <el-option
+                v-for="option in historySelectOptions"
+                :key="`current-${option.id}`"
+                :label="option.label"
+                :value="option.id"
+              />
+            </el-select>
+            <el-select
+              :model-value="selectedPreviousHistoryId"
+              class="history-select"
+              placeholder="Select comparison B"
+              :disabled="submissionHistory.length < 2"
+              @change="onPreviousHistoryChange"
+            >
+              <el-option
+                v-for="option in historySelectOptions"
+                :key="`previous-${option.id}`"
+                :label="option.label"
+                :value="option.id"
+                :disabled="option.id === selectedCurrentHistoryId"
+              />
+            </el-select>
+          </div>
+
+          <p class="summary" v-if="hasHistoryComparison && wpmDelta !== null">
+            Comparison A vs B WPM:
+            <strong>{{ currentHistoryEntry?.wpm }}</strong>
+            vs
+            <strong>{{ previousHistoryEntry?.wpm }}</strong>
+            ({{ wpmDelta >= 0 ? '+' : '' }}{{ wpmDelta }}).
+          </p>
+          <p class="hint" v-else>Submit at least two times to unlock comparison.</p>
+
+          <div class="analysis-meta" v-if="currentHistoryEntry">
+            <span>Current time: {{ formatHistoryTime(currentHistoryEntry.submittedAt) }}</span>
+            <span>Current words: {{ currentHistoryEntry.wordCount }}</span>
+            <span>Current WPM: {{ currentHistoryEntry.wpm }}</span>
+          </div>
+          <div class="analysis-meta" v-if="previousHistoryEntry">
+            <span>Previous words: {{ previousHistoryEntry.wordCount }}</span>
+            <span>Previous WPM: {{ previousHistoryEntry.wpm }}</span>
+          </div>
+
+          <div class="history-keyword-groups" v-if="hasHistoryComparison">
+            <div class="history-keyword-group">
+              <h4>New Keywords</h4>
+              <div class="keywords">
+                <el-tag
+                  v-for="word in keywordComparison.newKeywords"
+                  :key="`new-${word}`"
+                  size="small"
+                  type="success"
+                  class="keyword-tag"
+                >
+                  {{ word }}
+                </el-tag>
+                <span v-if="keywordComparison.newKeywords.length === 0" class="hint">No new keywords.</span>
+              </div>
+            </div>
+            <div class="history-keyword-group">
+              <h4>Dropped Keywords</h4>
+              <div class="keywords">
+                <el-tag
+                  v-for="word in keywordComparison.droppedKeywords"
+                  :key="`drop-${word}`"
+                  size="small"
+                  type="danger"
+                  class="keyword-tag"
+                >
+                  {{ word }}
+                </el-tag>
+                <span v-if="keywordComparison.droppedKeywords.length === 0" class="hint">No dropped keywords.</span>
+              </div>
+            </div>
+            <div class="history-keyword-group">
+              <h4>Shared Keyword Trend</h4>
+              <div class="keywords">
+                <el-tag
+                  v-for="item in keywordComparison.commonKeywordTrend"
+                  :key="`trend-${item.word}`"
+                  size="small"
+                  :type="item.delta > 0 ? 'warning' : 'info'"
+                  class="keyword-tag"
+                >
+                  {{ item.word }} ({{ item.previous }} -> {{ item.current }})
+                </el-tag>
+                <span v-if="keywordComparison.commonKeywordTrend.length === 0" class="hint">
+                  Shared keyword frequencies are unchanged.
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="history-list">
+          <h3>All History ({{ submissionHistory.length }})</h3>
+          <p class="hint" v-if="submissionHistory.length === 0">No submit history yet.</p>
+          <ul v-else>
+            <li
+              v-for="entry in submissionHistory"
+              :key="entry.id"
+              class="history-record-item"
+              :class="{ active: selectedHistoryDetailId === entry.id }"
+              @click="selectHistoryDetail(entry.id)"
+            >
+              <div class="history-list-item-head">
+                <div class="history-record-main">
+                  <el-checkbox
+                    :model-value="selectedHistoryDeleteIds.includes(entry.id)"
+                    @change="onHistoryDeleteChange(entry.id, $event)"
+                    @click.stop
+                  />
+                  <strong>{{ formatHistoryTime(entry.submittedAt) }}</strong>
+                </div>
+                <div class="history-list-actions">
+                  <el-button
+                    size="small"
+                    plain
+                    :type="selectedCurrentHistoryId === entry.id ? 'primary' : 'default'"
+                    @click.stop="setHistoryAsCurrent(entry.id)"
+                  >
+                    Set as A
+                  </el-button>
+                  <el-button
+                    size="small"
+                    plain
+                    :type="selectedPreviousHistoryId === entry.id ? 'success' : 'default'"
+                    :disabled="selectedCurrentHistoryId === entry.id && submissionHistory.length > 1"
+                    @click.stop="setHistoryAsPrevious(entry.id)"
+                  >
+                    Set as B
+                  </el-button>
+                </div>
+              </div>
+              <span>WPM {{ entry.wpm }}, words {{ entry.wordCount }}</span>
+              <span class="hint">
+                Keywords:
+                {{
+                  entry.keywords.length > 0
+                    ? entry.keywords.map((item) => `${item.word}(${item.count})`).join(', ')
+                    : 'none'
+                }}
+              </span>
+            </li>
+          </ul>
+        </div>
+
+        <div class="history-detail">
+          <h3>Transcript Snapshot</h3>
+          <p class="hint" v-if="!selectedHistoryDetailEntry">Click a history record to view transcript.</p>
+          <template v-else>
+            <div class="analysis-meta">
+              <span>Time: {{ formatHistoryTime(selectedHistoryDetailEntry.submittedAt) }}</span>
+              <span>Words: {{ selectedHistoryDetailEntry.wordCount }}</span>
+              <span>WPM: {{ selectedHistoryDetailEntry.wpm }}</span>
+            </div>
+            <el-input
+              :model-value="selectedHistoryDetailEntry.transcript || 'Transcript not stored in this old history record.'"
+              type="textarea"
+              :rows="12"
+              readonly
+            />
+          </template>
         </div>
       </div>
     </el-card>

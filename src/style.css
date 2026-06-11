@@ -124,6 +124,127 @@ body {
 .feature3-grid {
   display: grid;
   gap: 10px;
+  margin-top: 12px;
+}
+
+.history-layout {
+  display: grid;
+  grid-template-columns: 1.4fr 1fr;
+  gap: 14px;
+  align-items: start;
+}
+
+.history-compare,
+.history-list {
+  min-width: 0;
+}
+
+.history-compare-only {
+  display: grid;
+  gap: 10px;
+}
+
+.history-selection-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.history-select {
+  width: 100%;
+}
+
+.history-toolbar {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.history-manager-layout {
+  display: grid;
+  grid-template-columns: 1.3fr 1fr;
+  gap: 14px;
+  align-items: start;
+}
+
+.history-keyword-groups {
+  display: grid;
+  gap: 10px;
+}
+
+.history-keyword-group h4 {
+  margin: 0 0 6px;
+  font-size: 13px;
+  color: #4b5563;
+}
+
+.history-list h3 {
+  margin: 0 0 8px;
+  font-size: 14px;
+  color: #374151;
+}
+
+.history-list ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 8px;
+}
+
+.history-list li {
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+  padding: 8px 10px;
+  display: grid;
+  gap: 4px;
+}
+
+.history-record-item {
+  cursor: pointer;
+  transition: border-color 0.15s ease;
+}
+
+.history-record-item:hover {
+  border-color: #93c5fd;
+}
+
+.history-record-item.active {
+  border-color: #409eff;
+  background: #f0f7ff;
+}
+
+.history-list-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.history-record-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.history-list-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.history-detail {
+  min-width: 0;
+}
+
+.history-detail h3 {
+  margin: 0 0 8px;
+  font-size: 14px;
+  color: #374151;
 }
 
 .charts {
@@ -175,5 +296,30 @@ body {
 
   .charts {
     grid-template-columns: 1fr;
+  }
+
+  .history-layout {
+    grid-template-columns: 1fr;
+  }
+
+  .history-selection-row {
+    grid-template-columns: 1fr;
+  }
+
+  .history-manager-layout {
+    grid-template-columns: 1fr;
+  }
+
+  .history-toolbar {
+    justify-content: flex-start;
+  }
+
+  .history-list-item-head {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .history-list-actions {
+    justify-content: flex-start;
   }
 }
